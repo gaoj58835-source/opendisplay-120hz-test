@@ -1,0 +1,354 @@
+diff --git a/Mac/MacSender.swift b/Mac/MacSender.swift
+index 64c86a3..dc41cb9 100644
+--- a/Mac/MacSender.swift
++++ b/Mac/MacSender.swift
+@@ -747,6 +747,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
+                     return VirtualDisplay(name: displayName,
+                                           pointsWide: pointsWide, pointsHigh: pointsHigh,
+                                           scale: bootstrapCanvas.scale,
++                                          refreshRate: Double(VideoStreamConfiguration.requestedFrameRate(
++                                              displayMaxFrameRate: info.displayMaxFrameRate)),
+                                           descriptorMaxPixelsPerAxis: canvasPlan.descriptorMaxPixelsPerAxis,
+                                           sizeInMillimeters: mm,
+                                           serialNum: serial &+ totalOffset,
+@@ -1031,10 +1033,15 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
+         let previous = VirtualCanvasSize(pointsWide: vd.pointsWide,
+                                          pointsHigh: vd.pointsHigh,
+                                          scale: vd.scale)
++        let previousRefreshRate = vd.refreshRate
++        let refreshRate = Double(VideoStreamConfiguration.requestedFrameRate(
++            displayMaxFrameRate: info.displayMaxFrameRate))
+         let dimensionsChanged = vd.pointsWide != pointsWide || vd.pointsHigh != pointsHigh
+             || vd.scale != scale
+-        let didResize = if dimensionsChanged {
++        let modeChanged = dimensionsChanged || abs(vd.refreshRate - refreshRate) >= 0.5
++        let didResize = if modeChanged {
+             await resizeInPlace(vd, pointsWide: pointsWide, pointsHigh: pointsHigh, scale: scale,
++                                refreshRate: refreshRate,
+                                 arrangementKey: arrangementKey)
+         } else {
+             true
+@@ -1055,13 +1062,14 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
+             try ensureActiveDisplay(vd)
+             if error is CancellationError { throw error }
+             let nsError = error as NSError
+-            guard dimensionsChanged,
++            guard modeChanged,
+                   !(nsError.domain == "MacSender" && nsError.code == 4) else { throw error }
+             Log.info("virtual display mode \(canvas.pixelsWide)x\(canvas.pixelsHigh) did not come online "
+                 + "(\(error)) — rolling back to \(previous.pixelsWide)x\(previous.pixelsHigh)")
+             let rolledBack = await resizeInPlace(vd, pointsWide: previous.pointsWide,
+                                                  pointsHigh: previous.pointsHigh,
+                                                  scale: previous.scale,
++                                                 refreshRate: previousRefreshRate,
+                                                  arrangementKey: arrangementKey)
+             try ensureActiveDisplay(vd)
+             guard rolledBack else { return false }
+@@ -1124,11 +1132,13 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
+     /// stopped or moved on to another display.
+     @MainActor
+     private func resizeInPlace(_ vd: VirtualDisplay, pointsWide: Int, pointsHigh: Int,
+-                               scale: Int? = nil, arrangementKey: String) async -> Bool {
++                               scale: Int? = nil, refreshRate: Double? = nil,
++                               arrangementKey: String) async -> Bool {
+         guard !stopped, virtualDisplay === vd else { return false }
+         let origin = DisplayArrangement.origin(for: CGSize(width: pointsWide, height: pointsHigh),
+                                                device: arrangementKey, resizing: vd.displayID)
+         return await vd.resize(pointsWide: pointsWide, pointsHigh: pointsHigh, scale: scale,
++                               refreshRate: refreshRate,
+                                movingTo: origin,
+                                stillCurrent: { !self.stopped && self.virtualDisplay === vd })
+     }
+@@ -1313,10 +1323,11 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
+         let config = SCStreamConfiguration()
+         config.width = pixelsWide
+         config.height = pixelsHigh
+-        // Ask for 120 even though the virtual display is 60Hz: requesting
+-        // exactly 1/60 makes SCK's rate limiter skip frames that arrive a
+-        // hair early (beat frequency) — measured ~51fps instead of 60.
+-        config.minimumFrameInterval = CMTime(value: 1, timescale: 120)
++        // Oversample the selected rate, as upstream does for 60 FPS, to avoid
++        // rejecting captures that arrive slightly early. The admission limiter
++        // and encoder still use the negotiated FPS; this is not a delivery claim.
++        config.minimumFrameInterval = CMTime(value: 1,
++            timescale: Int32(max(120, selected.framesPerSecond * 2)))
+         // 420v matches the encoder's native input — skips a BGRA→YUV conversion
+         // inside VideoToolbox. (`-pixfmt bgra` reverts for A/B testing.)
+         config.pixelFormat = UserDefaults.standard.string(forKey: "pixfmt") == "bgra"
+diff --git a/Mac/StreamConfiguration.swift b/Mac/StreamConfiguration.swift
+index 393d4af..11a8511 100644
+--- a/Mac/StreamConfiguration.swift
++++ b/Mac/StreamConfiguration.swift
+@@ -51,7 +51,14 @@ struct PixelSize: Equatable {
+ struct VideoStreamConfiguration: Equatable {
+     static let h264Codec = "h264"
+     static let hevcCodec = "hevc"
+-    static let defaultFramesPerSecond = 60
++    // Experimental build: a positive display announcement and the receiver's
++    // codec envelope must both permit a higher rate. Legacy peers stay at 60.
++    static let defaultFramesPerSecond = 120
++
++    static func requestedFrameRate(displayMaxFrameRate: Int?) -> Int {
++        let displayRate = displayMaxFrameRate.flatMap { $0 > 0 ? $0 : nil } ?? 60
++        return min(defaultFramesPerSecond, displayRate)
++    }
+     // H.264 High@L5.2 MaxFS and MaxMBPS. Keeping these as codec constraints,
+     // rather than a model/display special case, is what makes 5K and future
+     // receiver sizes follow the same selection path.
+@@ -113,8 +120,7 @@ struct VideoStreamConfiguration: Equatable {
+             width: even(Int(Double(shown.width) * quality.scale)),
+             height: even(Int(Double(shown.height) * quality.scale)))
+         let targetFPS = max(1, min(requestedFramesPerSecond,
+-                                   displayMaxFrameRate.flatMap { $0 > 0 ? $0 : nil }
+-                                       ?? requestedFramesPerSecond))
++                                  Self.requestedFrameRate(displayMaxFrameRate: displayMaxFrameRate)))
+ 
+         // Absence is the legacy H.264 contract. Never infer HEVC support from
+         // an older receiver that did not advertise codec capabilities.
+@@ -157,7 +163,8 @@ struct VideoStreamConfiguration: Equatable {
+                 size = fitted
+             }
+ 
+-            var fps = targetFPS
++            // A missing codec envelope is the original 60 FPS H.264 contract.
++            var fps = receiverCapabilities == nil ? min(targetFPS, 60) : targetFPS
+             if let maximum = capability?.maxFrameRate, maximum > 0 {
+                 fps = min(fps, maximum)
+             }
+diff --git a/Mac/VirtualDisplay.swift b/Mac/VirtualDisplay.swift
+index a852c4e..4e45d6b 100644
+--- a/Mac/VirtualDisplay.swift
++++ b/Mac/VirtualDisplay.swift
+@@ -20,6 +20,7 @@ final class VirtualDisplay {
+     private(set) var pointsHigh: Int
+     /// Backing scale: 2 (HiDPI) or 1. A resize may change it.
+     private(set) var scale: Int
++    private(set) var refreshRate: Double
+     var pixelsWide: Int { pointsWide * scale }
+     var pixelsHigh: Int { pointsHigh * scale }
+ 
+@@ -41,6 +42,7 @@ final class VirtualDisplay {
+     /// `onOriginChange` reports where the display sits afterwards, so the
+     /// caller can persist user drags.
+     init?(name: String, pointsWide: Int, pointsHigh: Int, scale: Int = 2,
++          refreshRate: Double = 60,
+           descriptorMaxPixelsPerAxis: Int, sizeInMillimeters: CGSize,
+           serialNum: UInt32 = 0x0001, productID: UInt32 = 0x4F53,
+           restoreOrigin: CGPoint? = nil,
+@@ -48,6 +50,7 @@ final class VirtualDisplay {
+         self.pointsWide = pointsWide
+         self.pointsHigh = pointsHigh
+         self.scale = scale < 2 ? 1 : 2
++        self.refreshRate = min(120, max(1, refreshRate))
+         // Reserve the longer orientation on both axes. The fixed headroom also
+         // covers later receiver scaling changes (for example Larger Text to
+         // More Space) without destroying and recreating the virtual display.
+@@ -79,13 +82,13 @@ final class VirtualDisplay {
+         settings = CGVirtualDisplaySettings()
+         settings.hiDPI = self.scale == 2 ? 1 : 0
+         settings.modes = [
+-            CGVirtualDisplayMode(width: UInt(pointsWide), height: UInt(pointsHigh), refreshRate: 60)
++            CGVirtualDisplayMode(width: UInt(pointsWide), height: UInt(pointsHigh), refreshRate: self.refreshRate)
+         ]
+         guard display.apply(settings) else {
+             Log.info("CGVirtualDisplay applySettings FAILED")
+             return nil
+         }
+-        Log.info("virtual display created: id=\(display.displayID) \(pointsWide)x\(pointsHigh)pt @\(self.scale)x")
++        Log.info("virtual display created: id=\(display.displayID) \(pointsWide)x\(pointsHigh)pt @\(self.scale)x \(Int(self.refreshRate))Hz (experimental)")
+ 
+         // macOS defaults the new display to its 1x mode AND can restore a
+         // stale saved mode for this serial asynchronously, seconds after the
+@@ -125,9 +128,11 @@ final class VirtualDisplay {
+     @MainActor
+     @discardableResult
+     func resize(pointsWide: Int, pointsHigh: Int, scale: Int? = nil,
++                refreshRate: Double? = nil,
+                 movingTo origin: CGPoint?,
+                 stillCurrent: @MainActor () -> Bool = { true }) async -> Bool {
+         let scale = scale.map { $0 < 2 ? 1 : 2 } ?? self.scale
++        let refreshRate = min(120, max(1, refreshRate ?? self.refreshRate))
+         guard pointsWide * scale <= maxPixelsPerAxis, pointsHigh * scale <= maxPixelsPerAxis else {
+             Log.info("virtual display \(display.displayID) cannot resize beyond its descriptor")
+             return false
+@@ -136,7 +141,7 @@ final class VirtualDisplay {
+         let newSettings = CGVirtualDisplaySettings()
+         newSettings.hiDPI = scale == 2 ? 1 : 0
+         newSettings.modes = [
+-            CGVirtualDisplayMode(width: UInt(pointsWide), height: UInt(pointsHigh), refreshRate: 60)
++            CGVirtualDisplayMode(width: UInt(pointsWide), height: UInt(pointsHigh), refreshRate: refreshRate)
+         ]
+         // The enforcement tick must not run between the new mode and its
+         // placement: it would re-apply the old origin target, or report
+@@ -152,6 +157,7 @@ final class VirtualDisplay {
+         self.pointsWide = pointsWide
+         self.pointsHigh = pointsHigh
+         self.scale = scale
++        self.refreshRate = refreshRate
+         // A new mode gets a fresh chance: refusals belonged to the old size.
+         hidpiRefusals = 0
+         hidpiRetryAfter = .distantPast
+@@ -227,6 +233,7 @@ final class VirtualDisplay {
+                   $0.width == pointsWide && $0.height == pointsHigh
+                       && $0.pixelWidth == pointsWide * scale
+                       && $0.pixelHeight == pointsHigh * scale
++                      && ($0.refreshRate == 0 || abs($0.refreshRate - refreshRate) < 0.5)
+               }) else {
+             if recover {
+                 // Same back-off as a refusal: a mode list that stays without
+@@ -249,7 +256,8 @@ final class VirtualDisplay {
+         }
+         if let current = CGDisplayCopyDisplayMode(display.displayID),
+            current.width == hidpi.width, current.height == hidpi.height,
+-           current.pixelWidth == hidpi.pixelWidth, current.pixelHeight == hidpi.pixelHeight {
++           current.pixelWidth == hidpi.pixelWidth, current.pixelHeight == hidpi.pixelHeight,
++           (current.refreshRate == 0 || abs(current.refreshRate - refreshRate) < 0.5) {
+             hidpiRefusals = 0   // WindowServer may have restored it for us
+             return true
+         }
+diff --git a/MacTests/StreamConfigurationTests.swift b/MacTests/StreamConfigurationTests.swift
+index be7f2a5..6e94708 100644
+--- a/MacTests/StreamConfigurationTests.swift
++++ b/MacTests/StreamConfigurationTests.swift
+@@ -1,6 +1,54 @@
+ import XCTest
+ 
+ final class StreamConfigurationTests: XCTestCase {
++    func testExperimentalProMotionHEVCSelects120() throws {
++        let config = try VideoStreamConfiguration.make(
++            source: PixelSize(width: 2732, height: 2048), quality: .best,
++            codec: "hevc",
++            receiverCapabilities: [VideoCapability(codec: "hevc", maxFrameRate: 120)],
++            displayMaxFrameRate: 120)
++        XCTAssertEqual(config.framesPerSecond, 120)
++    }
++
++    func testExperimentalSenderRespectsOfficialReceiver60FPSLimit() throws {
++        let config = try VideoStreamConfiguration.make(
++            source: PixelSize(width: 2388, height: 1668), quality: .best,
++            codec: "hevc",
++            receiverCapabilities: [VideoCapability(codec: "hevc", maxFrameRate: 60)],
++            displayMaxFrameRate: 120)
++        XCTAssertEqual(config.framesPerSecond, 60)
++    }
++
++    func testExperimentalSenderNeedsPositiveDisplayAndCodecAnnouncements() throws {
++        for rate: Int? in [nil, 0, -1, 60] {
++            let config = try VideoStreamConfiguration.make(
++                source: PixelSize(width: 1920, height: 1080), quality: .best,
++                codec: "hevc",
++                receiverCapabilities: [VideoCapability(codec: "hevc", maxFrameRate: 120)],
++                displayMaxFrameRate: rate)
++            XCTAssertEqual(config.framesPerSecond, 60)
++        }
++        let legacy = try VideoStreamConfiguration.make(
++            source: PixelSize(width: 1920, height: 1080), quality: .best,
++            displayMaxFrameRate: 120)
++        XCTAssertEqual(legacy.framesPerSecond, 60)
++    }
++
++    func testExperimental120PreservesH264LevelAndDecodeBudget() throws {
++        let capped = try VideoStreamConfiguration.make(
++            source: PixelSize(width: 2732, height: 2048), quality: .best,
++            receiverCapabilities: [VideoCapability(codec: "h264", maxFrameRate: 120)],
++            displayMaxFrameRate: 120)
++        XCTAssertLessThan(capped.framesPerSecond, 120)
++        let pixels = capped.encodedSize.width * capped.encodedSize.height
++        let budgeted = try VideoStreamConfiguration.make(
++            source: capped.encodedSize, quality: .best,
++            receiverCapabilities: [VideoCapability(codec: "h264", maxFrameRate: 120,
++                                                  maxPixelsPerSecond: pixels * 40)],
++            displayMaxFrameRate: 120)
++        XCTAssertEqual(budgeted.framesPerSecond, 40)
++    }
++
+     func testFiveKBestUsesReceiverRasterAtSafeH264Rate() throws {
+         let config = try VideoStreamConfiguration.make(
+             source: PixelSize(width: 5120, height: 2880),
+diff --git a/Shared/StreamReceiver.swift b/Shared/StreamReceiver.swift
+index 4b97208..9db7488 100644
+--- a/Shared/StreamReceiver.swift
++++ b/Shared/StreamReceiver.swift
+@@ -954,7 +954,14 @@ final class StreamReceiver: ObservableObject {
+         hello["panel"] = panel.json
+         // Additive joint capability. The legacy rectangle below stays on the
+         // wire while independently updated senders remain in the field.
+-        var h264: [String: Any] = ["codec": "h264", "maxFrameRate": 60]
++        #if os(iOS)
++        // Opt-in experimental receiver. Keep the decoder's pixel budget and
++        // sender's codec level checks; a 120 Hz panel is not a decode benchmark.
++        let experimentalFrameRate = min(120, max(1, displayMaxFrameRate))
++        #else
++        let experimentalFrameRate = 60
++        #endif
++        var h264: [String: Any] = ["codec": "h264", "maxFrameRate": experimentalFrameRate]
+         if let maxEncodeWide, let maxEncodeHigh {
+             h264["maxWidth"] = maxEncodeWide
+             h264["maxHeight"] = maxEncodeHigh
+diff --git a/iOS/OpenSidecarPhoneApp.swift b/iOS/OpenSidecarPhoneApp.swift
+index ad8672b..a3059a5 100644
+--- a/iOS/OpenSidecarPhoneApp.swift
++++ b/iOS/OpenSidecarPhoneApp.swift
+@@ -615,7 +615,7 @@ final class ReceiverModel: ObservableObject {
+             maxEncodeWide: nil, maxEncodeHigh: nil,
+             hevc: decodesHEVC
+                 ? VideoCapability(codec: "hevc", maxWidth: longSide, maxHeight: longSide,
+-                                  maxFrameRate: 60)
++                                  maxFrameRate: min(120, max(1, displayMaxFrameRate)))
+                 : nil)
+         receiver.setPanel(pixelsWide: w, pixelsHigh: h, scale: scale,
+                           displayMaxFrameRate: displayMaxFrameRate,
+@@ -840,6 +840,32 @@ struct VideoLayerView: UIViewRepresentable {
+     }
+ 
+     final class VideoView: UIView {
++        // Request ProMotion while this video view is attached. This hint does
++        // not measure decoded/presented FPS or override iPadOS power policy.
++        private final class RefreshRateTarget: NSObject {
++            @objc func tick(_ link: CADisplayLink) {}
++        }
++        private let refreshRateTarget = RefreshRateTarget()
++        private var refreshRateLink: CADisplayLink?
++
++        override func didMoveToWindow() {
++            super.didMoveToWindow()
++            refreshRateLink?.invalidate()
++            refreshRateLink = nil
++            guard let window else { return }
++            let rate = Float(min(120, window.screen.maximumFramesPerSecond))
++            guard rate > 60 else { return }
++            let link = CADisplayLink(target: refreshRateTarget,
++                                     selector: #selector(RefreshRateTarget.tick(_:)))
++            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: rate,
++                                                            preferred: rate)
++            link.add(to: .main, forMode: .common)
++            refreshRateLink = link
++            Log.info("experimental ProMotion presentation request: \(Int(rate))Hz")
++        }
++
++        deinit { refreshRateLink?.invalidate() }
++
+         weak var receiver: StreamReceiver?
+         var metalRenderer: MetalVideoRenderer?
+         let inputEngine = InputCaptureEngine()
+diff --git a/project.yml b/project.yml
+index f0b9ba0..3607826 100644
+--- a/project.yml
++++ b/project.yml
+@@ -190,7 +190,7 @@ targets:
+     info:
+       path: iOS/Info.plist
+       properties:
+-        CFBundleDisplayName: OpenDisplay
++        CFBundleDisplayName: OpenDisplay 120 Test
+         CFBundleIconName: AppIcon
+         CFBundleShortVersionString: "$(MARKETING_VERSION)"
+         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+@@ -209,6 +209,6 @@ targets:
+           - UIInterfaceOrientationPortraitUpsideDown
+     settings:
+       base:
+-        PRODUCT_BUNDLE_IDENTIFIER: com.peetzweg.opensidecar.ios
++        PRODUCT_BUNDLE_IDENTIFIER: com.peetzweg.opensidecar.ios.experimental120
+         TARGETED_DEVICE_FAMILY: "1,2"
+         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
