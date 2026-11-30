@@ -115,6 +115,69 @@ index 393d4af..11a8511 100644
              if let maximum = capability?.maxFrameRate, maximum > 0 {
                  fps = min(fps, maximum)
              }
+diff --git a/Mac/USBAccessory.swift b/Mac/USBAccessory.swift
+index 2ff8ebd..fd9b572 100644
+--- a/Mac/USBAccessory.swift
++++ b/Mac/USBAccessory.swift
+@@ -427,20 +427,19 @@ final class AccessoryRelay {
+ 
+     private static func start(_ conn: NWConnection, queue: DispatchQueue) async throws {
+         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+-            var resumed = false   // the handler fires on `queue` (serial)
++            let resumed = OSAllocatedUnfairLock(initialState: false)
+             conn.stateUpdateHandler = { state in
+-                guard !resumed else { return }
+                 switch state {
+                 case .ready:
+-                    resumed = true
++                    guard !resumed.withLock({ done in let was = done; done = true; return was }) else { return }
+                     cont.resume()
+                 case .failed(let error), .waiting(let error):
+                     // Loopback has no path changes to wait for.
+-                    resumed = true
++                    guard !resumed.withLock({ done in let was = done; done = true; return was }) else { return }
+                     conn.cancel()
+                     cont.resume(throwing: error)
+                 case .cancelled:
+-                    resumed = true
++                    guard !resumed.withLock({ done in let was = done; done = true; return was }) else { return }
+                     cont.resume(throwing: CancellationError())
+                 default:
+                     break
+diff --git a/Mac/Usbmux.swift b/Mac/Usbmux.swift
+index c4fedd4..16bf42e 100644
+--- a/Mac/Usbmux.swift
++++ b/Mac/Usbmux.swift
+@@ -14,6 +14,7 @@
+ 
+ import Foundation
+ import Network
++import os
+ 
+ struct UsbmuxDevice: Hashable, Identifiable {
+     let deviceID: Int     // usbmuxd's handle — changes on every replug
+@@ -138,17 +139,17 @@ enum Usbmux {
+     static func open(queue: DispatchQueue) async throws -> NWConnection {
+         let conn = NWConnection(to: .unix(path: socketPath), using: .tcp)
+         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+-            var resumed = false   // the handler fires on `queue` (serial)
++            // A locked state box also compiles with the Swift 5.10 toolchain.
++            let resumed = OSAllocatedUnfairLock(initialState: false)
+             conn.stateUpdateHandler = { state in
+-                guard !resumed else { return }
+                 switch state {
+                 case .ready:
+-                    resumed = true
++                    guard !resumed.withLock({ done in let was = done; done = true; return was }) else { return }
+                     cont.resume()
+                 case .failed(let error), .waiting(let error):
+                     // No path updates on a Unix socket — .waiting would hang
+                     // forever, so treat it as failure and let callers retry.
+-                    resumed = true
++                    guard !resumed.withLock({ done in let was = done; done = true; return was }) else { return }
+                     conn.cancel()
+                     cont.resume(throwing: error)
+                 default:
 diff --git a/Mac/VirtualDisplay.swift b/Mac/VirtualDisplay.swift
 index a852c4e..4e45d6b 100644
 --- a/Mac/VirtualDisplay.swift
