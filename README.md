@@ -2,11 +2,11 @@
 
 基于 [peetzweg/opendisplay v1.30.3](https://github.com/peetzweg/opendisplay/tree/v1.30.3)，固定上游提交 `90f7446e01a5ce051fc6f8c2eca16dc1cea3557b`。目标设备为 M1 Pro Mac（macOS 14.2）和 M2 iPad Pro（iPadOS 27）。
 
-这是尚未经过这套设备实测的实验修改版，120fps 是请求上限，实际捕获、编码、接收和呈现帧率需要分别验证。
+Mac 与 iPad 两端已使用现有 Xcode 15.4 命令行工具成功编译，Mac 最低系统版本和签名、IPA 结构已验证；尚未完成设备安装与 USB 实测。120fps 是请求上限，实际捕获、编码、接收和呈现帧率需要分别验证。
 
 ## 构建
 
-[构建工作流](https://github.com/gaoj58835-source/opendisplay-120hz-test/actions/workflows/build-120hz.yml)在 GitHub 云端生成两端程序，本机无需安装新 Xcode。工作流检出固定上游提交、校验并应用本仓库的补丁，然后测试、编译和打包。
+[构建工作流](https://github.com/gaoj58835-source/opendisplay-120hz-test/actions/workflows/build-120hz.yml)可手动触发，在 GitHub 云端生成两端程序。本次云端运行因 macOS arm64 机器容量不足、未能分配到运行器而失败，已改用本机原有工具完成备用包；没有新增 Xcode 或升级系统。工作流检出固定上游提交、校验并应用本仓库的补丁，然后测试、编译和打包。
 
 构建成功后，Artifacts 中的 `OpenDisplay-120-experiment` 包含：
 
@@ -20,7 +20,7 @@
 
 补丁提高视频流请求上限，使虚拟显示器创建与调整模式时保留请求刷新率，iPad 接收端声明至多 120fps，并在视频视图显示期间请求 ProMotion。对端声明的帧率、解码预算和 H.264 编码级别限制仍会生效，旧版接收器仍限制为 60fps。
 
-本地已通过 52 项策略/画布 XCTest 回归测试、14 项帧率协商与限帧检查，以及 Swift 语法和构建脚本检查。完整两端编译与实机 USB 呈现测试以 Actions 结果和设备测试为准。
+本地已通过 52 项策略/画布 XCTest 回归测试、14 项帧率协商与限帧检查，以及 Swift 语法和构建脚本检查。两端已本地编译并打包；实机 USB 呈现测试仍待完成。补丁另包含两处旧 Swift 编译器的 Network 回调兼容修正，使用上游已有的锁状态模式保证只恢复一次 continuation。
 
 测试时先选择 Fast 或 Balanced，打开接收端性能面板，确认 USB 连接、编解码格式和实际接收 FPS。在持续滚动或移动窗口时测量；静止桌面不会持续产生新画面。配置日志显示 `@120fps` 仅说明选择了目标帧率，不能单独证明屏幕实际呈现 120fps。
 
